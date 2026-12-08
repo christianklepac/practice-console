@@ -108,6 +108,19 @@ label.f{display:flex;flex-direction:column;gap:6px}
 .libitem:focus-visible{outline:2px solid var(--accent)}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(84px + env(safe-area-inset-bottom,0px));background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:10px;font-weight:600;font-size:14px;z-index:9}
 .skel{color:var(--faint)}
+/* photos */
+.vh{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none}
+.thumbs{display:grid;grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:8px}
+.thumb{all:unset;box-sizing:border-box;cursor:pointer;position:relative;aspect-ratio:1;max-width:100%;border-radius:10px;overflow:hidden;background:var(--panel-2);border:1px solid var(--line)}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb .tag{position:absolute;left:4px;bottom:4px;font-family:var(--font-mono);font-size:10px;background:var(--bg);color:var(--muted);border-radius:4px;padding:1px 5px}
+.thumb:focus-visible{outline:2px solid var(--accent)}
+.viewer{position:fixed;inset:0;z-index:20;background:#0b0c0e;display:flex;flex-direction:column;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)}
+.viewer .bar{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:10px max(12px,env(safe-area-inset-right,0px)) 10px max(12px,env(safe-area-inset-left,0px))}
+.viewer .stage{flex:1;min-height:0;overflow:auto;display:flex;align-items:center;justify-content:center}
+.viewer .stage img{max-width:100%;max-height:100%;object-fit:contain;display:block}
+.viewer .stage.zoom{display:block}
+.viewer .stage.zoom img{max-width:none;max-height:none;width:200%}
 details summary{cursor:pointer;min-height:44px;display:flex;align-items:center}
 .metro{display:flex;flex-direction:column;gap:14px}
 .bpmrow{display:grid;grid-template-columns:48px 48px minmax(0,1fr) 48px 48px;gap:6px;align-items:center}
@@ -142,13 +155,17 @@ img{max-width:100%}
 <div id="app"></div>
 <nav class="tabs" id="tabs" aria-label="Sections"></nav>
 <div id="toast" class="toast" hidden></div>
+<div id="viewer" class="viewer" hidden role="dialog" aria-modal="true" aria-label="Photo"></div>
+<input type="file" id="ph-cam" class="vh" accept="image/*" capture="environment" tabindex="-1" aria-hidden="true">
+<input type="file" id="ph-file" class="vh" accept="image/*" multiple tabindex="-1" aria-hidden="true">
 
 <script>
 (function(){
 const SHEET_ID='1xRTmAqpQfP0WJvsuw86uJZ7CtCqmmtIvbr1H_PHgoqM';
 const SHEET_URL='https://docs.google.com/spreadsheets/d/'+SHEET_ID+'/edit';
 const CLIENT_ID='780031919571-o7vnff1gdeqbh74erpomlm4kgkujbd2b.apps.googleusercontent.com';
-const SCOPE='https://www.googleapis.com/auth/spreadsheets';
+const SCOPE='https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file';
+const DRIVE='https://www.googleapis.com/drive/v3',UPLOAD='https://www.googleapis.com/upload/drive/v3';
 const API='https://sheets.googleapis.com/v4/spreadsheets/'+SHEET_ID;
 const DAY=86400000;
 const CAT_ORDER=['A','B','C','D1','D2','E','F','G'];
@@ -156,7 +173,7 @@ const FALLBACK_NAMES={A:'Skill-building',B:'Vocabulary',C:'Repertoire',D1:'Songw
 const FINISH_STAGES=['demo','mixed','ongoing'];
 
 const S={tab:'today',lib:null,libErr:null,libSyncedAt:null,sessions:[],sheetSessions:[],sheetLoaded:false,active:null,authNeeded:false,syncing:false,sesErr:null,
-  skip:new Set(),log:null,libFilter:'',libCat:'',addMsg:'',toastT:null};
+  skip:new Set(),addPhotos:{},photoErr:null,photoBusy:false,viewer:null,log:null,libFilter:'',libCat:'',addMsg:'',toastT:null};
 
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -174,8 +191,8 @@ function colLetter(i){let s='';i++;while(i>0){const m=(i-1)%26;s=String.fromChar
 
 /* ---------- Google auth + Sheets API ---------- */
 const AUTH={token:null,exp:0};
-(()=>{const t=lsGet('pc.tok');if(t&&t.exp>Date.now()+60000){AUTH.token=t.token;AUTH.exp=t.exp}})();
-function hasToken(){return !!AUTH.token&&AUTH.exp>Date.now()+30000}
+(()=>{const t=lsGet('pc.tok');if(t&&t.exp>Date.now()+60000){AUTH.token=t.token;AUTH.exp=t.exp;AUTH.drive=/drive\.file/.test(t.scope||'')}})();
+function hasToken(){return !!AUTH.token&&AUTH.exp>Date.now()+30000&&AUTH.drive}
 function redirectUri(){return location.origin+location.pathname.replace(/index\.html$/,'')}
 // Full-page OAuth redirect (works inside installed apps, where sign-in pop-ups fail).
 // silent=true asks Google for a token without showing anything; it comes straight back
@@ -205,7 +222,8 @@ function handleOAuthReturn(){
     S.libErr={code:p.get('error')==='access_denied'?'auth_denied':'auth_failed',message:p.get('error')};return}
   if(!want||p.get('state')!==want){if(!silent)S.libErr={code:'auth_failed',message:'sign-in state mismatch, try again'};return}
   AUTH.token=p.get('access_token');AUTH.exp=Date.now()+(Number(p.get('expires_in'))||3600)*1000;
-  lsSet('pc.tok',{token:AUTH.token,exp:AUTH.exp});lsSet('pc.consented',true);lsSet('pc.silentOk',true);
+  const sc=p.get('scope')||'';AUTH.drive=/drive\.file/.test(sc);
+  lsSet('pc.tok',{token:AUTH.token,exp:AUTH.exp,scope:sc});lsSet('pc.consented',true);lsSet('pc.silentOk',true);
 }
 async function api(path,opts){
   if(!hasToken())throw {code:'auth'};
@@ -223,7 +241,7 @@ async function appendRows(range,values){return api('/values/'+encodeURIComponent
 function parseLibrary(act,foc,thr,set){
   const h=(act[0]||[]).map(x=>String(x).trim().toLowerCase());
   const ix=n=>h.indexOf(n);
-  const I={name:ix('activity'),cat:ix('category'),focus:ix('focus'),kind:ix('kind'),thread:ix('thread'),link:ix('link'),every:ix('every (days)'),status:ix('status'),pinned:ix('pinned'),added:ix('added'),notes:ix('notes'),missing:ix('missing info'),id:ix('id')};
+  const I={name:ix('activity'),cat:ix('category'),focus:ix('focus'),kind:ix('kind'),thread:ix('thread'),link:ix('link'),every:ix('every (days)'),status:ix('status'),pinned:ix('pinned'),added:ix('added'),notes:ix('notes'),missing:ix('missing info'),id:ix('id'),images:ix('images')};
   const g=(r,k)=>I[k]<0?'':String(r[I[k]]??'').trim();
   const activities=[];let firstEmpty=null;
   for(let i=1;i<act.length;i++){const r=act[i]||[];const name=g(r,'name');
@@ -231,7 +249,7 @@ function parseLibrary(act,foc,thr,set){
     const every=parseFloat(g(r,'every'));const added=Date.parse(g(r,'added'));
     activities.push({row:i+1,name,everyRaw:g(r,'every'),cat:g(r,'cat').toUpperCase(),focus:g(r,'focus'),kind:g(r,'kind'),thread:g(r,'thread'),link:g(r,'link'),
       every:isFinite(every)&&every>0?every:null,status:g(r,'status'),pinned:g(r,'pinned').toUpperCase()==='TRUE',added:isFinite(added)?added:null,
-      notes:g(r,'notes'),missing:g(r,'missing'),id:g(r,'id')});}
+      notes:g(r,'notes'),missing:g(r,'missing'),id:g(r,'id'),images:g(r,'images').split(/[\s,]+/).filter(Boolean)});}
   if(firstEmpty==null)firstEmpty=act.length+1;
   const focus=[];for(let i=1;i<foc.length;i++){const r=foc[i]||[];if(r[0])focus.push({name:String(r[0]).trim(),cat:String(r[1]||'').trim().toUpperCase()})}
   const threads={};for(let i=1;i<thr.length;i++){const r=thr[i]||[];if(r[0])threads[String(r[0]).trim()]={name:String(r[0]).trim(),type:r[1]||'',stage:r[2]||'',status:r[3]||'',notes:r[4]||''}}
@@ -263,6 +281,7 @@ async function sync(interactive){
     S.libErr=null;S.authNeeded=false;
   }catch(e){if(e.code==='auth')S.authNeeded=true;else S.libErr=e}
   S.syncing=false;mergeSessions();render();
+  if(!S.authNeeded&&!S.libErr&&photoQ().length)flushPhotos();
 }
 // Activities need a stable ID so renaming one in the sheet doesn't orphan its history.
 async function backfillIds(rawRows){
@@ -406,6 +425,124 @@ function checkAway(){const a=S.active;if(!a||a.pausedAt||a.awayFrom||S.log)retur
   if(seen&&seen>=a.startedAt&&Date.now()-seen>90*60000){a.awayFrom=seen;saveActive()}}
 function patchActive(p){if(!S.active)return;Object.assign(S.active,p);saveActive();render()}
 
+/* ---------- Reference photos (Google Drive) ---------- */
+// Photos are shrunk on the phone, kept in a local cache, uploaded to a "Practice Console photos"
+// folder in Drive, and linked to the activity through the sheet's Images column (Drive file IDs).
+// Ones taken offline or signed out wait in the cache and upload on the next sync.
+const IMGC='pc-img';const imgURL={};
+const imgKey=ref=>location.origin+'/__img/'+encodeURIComponent(ref);
+async function imgCache(){try{return window.caches?await caches.open(IMGC):null}catch(e){return null}}
+const memBlobs={};
+async function cachePut(ref,blob){const c=await imgCache();if(c)await c.put(imgKey(ref),new Response(blob,{headers:{'Content-Type':blob.type||'image/jpeg'}}));else memBlobs[ref]=blob}
+async function cacheGet(ref){const c=await imgCache();if(c){const r=await c.match(imgKey(ref));return r?r.blob():null}return memBlobs[ref]||null}
+async function cacheDel(ref){const c=await imgCache();if(c)await c.delete(imgKey(ref));delete memBlobs[ref]}
+function photoQ(){return lsGet('pc.imgQ')||[]}
+const actKey=a=>a?(a.id||a.activityId||('name:'+(a.name||a.activityName))):null;
+function findAct(key){if(!S.lib||!key)return null;return S.lib.activities.find(x=>x.id===key||('name:'+x.name)===key)||null}
+function photosFor(key,name){const a=findAct(key)||(name?findAct('name:'+name):null);const ids=a?a.images:[];
+  const pend=photoQ().filter(q=>q.key===key||(a&&(q.key===a.id||q.key==='name:'+a.name))).map(q=>'p:'+q.tmp);return [...ids,...pend]}
+async function gfetch(url,opts){
+  if(!hasToken())throw {code:'auth'};
+  let r;try{r=await fetch(url,{...(opts||{}),headers:{Authorization:'Bearer '+AUTH.token,...((opts&&opts.headers)||{})}})}catch(e){throw {code:'offline'}}
+  if(r.status===401){AUTH.token=null;lsSet('pc.tok',null);throw {code:'auth'}}
+  if(!r.ok){let m='';try{m=(await r.json()).error.message}catch(e){}
+    if(r.status===403&&/not been used|disabled/i.test(m))throw {code:'drive_off',message:m};
+    if(r.status===403&&/insufficient|scope/i.test(m)){AUTH.drive=false;throw {code:'auth'}}
+    throw {code:'http_'+r.status,message:m}}
+  return r;
+}
+async function photoFolder(){let id=lsGet('pc.imgFolder');if(id)return id;
+  const q=encodeURIComponent("name='Practice Console photos' and mimeType='application/vnd.google-apps.folder' and trashed=false");
+  const j=await (await gfetch(DRIVE+'/files?q='+q+'&fields=files(id)&spaces=drive')).json();id=j.files&&j.files[0]&&j.files[0].id;
+  if(!id)id=(await (await gfetch(DRIVE+'/files?fields=id',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name:'Practice Console photos',mimeType:'application/vnd.google-apps.folder'})})).json()).id;
+  lsSet('pc.imgFolder',id);return id}
+async function uploadBlob(blob,name){
+  const send=async()=>{const fd=new FormData();
+    fd.append('metadata',new Blob([JSON.stringify({name,parents:[await photoFolder()],mimeType:'image/jpeg'})],{type:'application/json'}));fd.append('file',blob);
+    return (await (await gfetch(UPLOAD+'/files?uploadType=multipart&fields=id',{method:'POST',body:fd})).json()).id};
+  try{return await send()}catch(e){if(e.code==='http_404'){lsSet('pc.imgFolder',null);return send()}throw e}}
+// Read the ID, name and Images columns fresh, find the activity's row, and rewrite its Images cell.
+async function editImagesCell(key,fn){const I=S.lib&&S.lib.cols;if(!I||I.images<0)throw {code:'no_images_col'};
+  const L=i=>colLetter(i);const [nm,ids,im]=await batchGet(['Activities!'+L(I.name)+'1:'+L(I.name)+'1000','Activities!'+L(I.id)+'1:'+L(I.id)+'1000','Activities!'+L(I.images)+'1:'+L(I.images)+'1000']);
+  const cell=(rows,i)=>String(((rows[i]||[])[0])??'').trim();let row=-1;
+  for(let i=1;i<Math.max(nm.length,ids.length);i++){if(key.startsWith('name:')?cell(nm,i)===key.slice(5):cell(ids,i)===key){row=i;break}}
+  if(row<1)throw {code:'activity_missing'};
+  const cur=cell(im,row).split(/[\s,]+/).filter(Boolean);const next=fn(cur);
+  await updateValues('Activities!'+L(I.images)+(row+1),[[next.join(', ')]]);return next}
+async function shrink(file){const max=1800;let src;
+  try{src=await createImageBitmap(file,{imageOrientation:'from-image'})}
+  catch(e){src=await new Promise((res,rej)=>{const im=new Image();im.onload=()=>res(im);im.onerror=rej;im.src=URL.createObjectURL(file)})}
+  const w=src.width,h=src.height,k=Math.min(1,max/Math.max(w,h));const c=document.createElement('canvas');c.width=Math.round(w*k);c.height=Math.round(h*k);
+  c.getContext('2d').drawImage(src,0,0,c.width,c.height);return new Promise(r=>c.toBlob(b=>r(b||file),'image/jpeg',0.85))}
+async function queuePhotos(key,name,files){
+  for(const f of files){const tmp=Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+    let b;try{b=await shrink(f)}catch(e){b=f}await cachePut('p:'+tmp,b);
+    const q=photoQ();q.push({tmp,key,name:(name||'photo').slice(0,60)+' '+new Date().toISOString().slice(0,10)+'.jpg',at:Date.now()});lsSet('pc.imgQ',q)}
+  render();flushPhotos();
+}
+let photoFlush=null;
+function flushPhotos(){if(photoFlush)return photoFlush;
+  photoFlush=(async()=>{let n=0;
+    if(!hasToken()||!S.lib){render();return 0}
+    S.photoBusy=true;render();
+    try{for(const q of photoQ()){
+      const blob=await cacheGet('p:'+q.tmp);if(!blob){lsSet('pc.imgQ',photoQ().filter(x=>x.tmp!==q.tmp));continue}
+      const id=q.fileId||await uploadBlob(blob,q.name);
+      if(!q.fileId){lsSet('pc.imgQ',photoQ().map(x=>x.tmp===q.tmp?{...x,fileId:id}:x))}
+      await editImagesCell(q.key,cur=>cur.includes(id)?cur:[...cur,id]);
+      await cachePut(id,blob);await cacheDel('p:'+q.tmp);
+      if(imgURL['p:'+q.tmp]){imgURL[id]=imgURL['p:'+q.tmp];delete imgURL['p:'+q.tmp]}
+      const a=findAct(q.key);if(a&&!a.images.includes(id))a.images.push(id);
+      lsSet('pc.imgQ',photoQ().filter(x=>x.tmp!==q.tmp));n++}
+      S.photoErr=null}
+    catch(e){if(e.code==='auth')S.authNeeded=true;else S.photoErr=e}
+    S.photoBusy=false;render();if(n)toast(n===1?'Photo saved':n+' photos saved');return n})().finally(()=>{photoFlush=null});
+  return photoFlush}
+async function loadImg(ref){if(imgURL[ref])return imgURL[ref];
+  let b=await cacheGet(ref);
+  if(!b&&!ref.startsWith('p:')&&hasToken()){b=await (await gfetch(DRIVE+'/files/'+encodeURIComponent(ref)+'?alt=media')).blob();await cachePut(ref,b)}
+  if(!b)return null;return imgURL[ref]=URL.createObjectURL(b)}
+function hydrateImgs(){document.querySelectorAll('img[data-ref]:not([src])').forEach(el=>{const ref=el.dataset.ref;
+  loadImg(ref).then(u=>{if(u)el.src=u;else el.closest('.thumb')&&el.closest('.thumb').setAttribute('data-missing','1')}).catch(()=>{})})}
+function thumbsHtml(refs,ctx){return `<div class="thumbs">${refs.map((r,i)=>`<button type="button" class="thumb" data-act="view-photo" data-ctx="${esc(ctx)}" data-i="${i}" aria-label="Open photo ${i+1}"><img data-ref="${esc(r)}" alt=""${imgURL[r]?` src="${imgURL[r]}"`:''}>${r.startsWith('p:')?'<span class="tag">NOT UPLOADED</span>':''}</button>`).join('')}</div>`}
+function photoStatusHtml(){const n=photoQ().length;const e=S.photoErr;
+  if(e){const c=e.code;const m=c==='drive_off'?'Turn on the Google Drive API in the Practice Console Google Cloud project, then tap Try again.':
+    c==='no_images_col'?'Add a column named Images to the Activities tab of the sheet.':c==='activity_missing'?'Couldn’t find this activity in the sheet. Was it renamed or deleted?':
+    c==='offline'?'You’re offline.':'Couldn’t upload ('+esc(c)+(e.message?': '+esc(e.message):'')+').';
+    return `<div class="banner bad" role="status"><span class="msg">${m}${n?' '+n+' '+(n===1?'photo is':'photos are')+' saved on this device.':''}</span><button class="btn" data-act="photo-retry">Try again</button></div>`}
+  if(S.photoBusy)return '<p class="note" style="margin:0">Uploading photos…</p>';
+  if(n&&!hasToken())return `<p class="note" style="margin:0">${n} ${n===1?'photo is':'photos are'} saved on this device and will upload after you connect.</p>`;
+  return ''}
+function photoButtons(ctx){return `<div class="row"><button type="button" class="btn" data-act="photo-take" data-ctx="${esc(ctx)}">Take photo</button><button type="button" class="btn ghost" data-act="photo-pick" data-ctx="${esc(ctx)}">Choose image</button></div>`}
+function sessionPhotosHtml(){const a=S.active;const refs=photosFor(a.activityId||('name:'+a.activityName),a.activityName);
+  return `<div class="card" style="display:flex;flex-direction:column;gap:10px">
+    <div class="mhead"><span class="label">Reference photos${refs.length?' · '+refs.length:''}</span></div>
+    ${refs.length?thumbsHtml(refs,'session'):'<p class="note" style="margin:0">Snap the page from the book, or your own tab or notes, to see it here every time this comes up.</p>'}
+    ${photoButtons('session')}${photoStatusHtml()}
+  </div>`}
+function viewerRefs(ctx){if(ctx==='session'&&S.active)return photosFor(S.active.activityId||('name:'+S.active.activityName),S.active.activityName);
+  if(ctx&&ctx.startsWith('add-'))return (S.addPhotos[ctx.slice(4)]||[]).map((_,i)=>'a:'+ctx.slice(4)+':'+i);return []}
+function renderViewer(){const V=S.viewer;const el=$('#viewer');if(!V){el.hidden=true;el.innerHTML='';return}
+  const refs=viewerRefs(V.ctx);if(!refs.length){S.viewer=null;el.hidden=true;return}V.i=Math.min(V.i,refs.length-1);const ref=refs[V.i];
+  const src=ref.startsWith('a:')?addURL(ref):imgURL[ref];
+  el.innerHTML=`<div class="bar"><button class="btn" data-act="viewer-close">Close</button><span class="label">${V.i+1} / ${refs.length}</span>
+    <span class="row" style="gap:6px">${refs.length>1?'<button class="btn" data-act="viewer-prev" aria-label="Previous photo">‹</button><button class="btn" data-act="viewer-next" aria-label="Next photo">›</button>':''}
+    ${V.confirm?'<button class="btn" data-act="viewer-remove-yes">Remove it</button>':'<button class="btn ghost" data-act="viewer-remove">Remove</button>'}</span></div>
+    <div class="stage${V.zoom?' zoom':''}" data-act="viewer-zoom"><img ${src?`src="${src}"`:`data-ref="${esc(ref)}"`} alt="Reference photo ${V.i+1}"></div>
+    ${V.confirm?'<p class="note" style="margin:0;padding:8px 16px;text-align:center">Removes the photo from this activity. The file stays in your Drive folder.</p>':''}`;
+  el.hidden=false;hydrateImgs();wakeOn()}
+const addURLs={};function addURL(ref){if(!addURLs[ref]){const [,p,i]=ref.split(':');const f=(S.addPhotos[p]||[])[+i];if(f)addURLs[ref]=URL.createObjectURL(f)}return addURLs[ref]}
+function addPhotosHtml(p){const fs=S.addPhotos[p]||[];
+  return `<div class="f" style="display:flex;flex-direction:column;gap:8px"><span class="label">Photo (optional)</span>
+    ${fs.length?`<div class="thumbs">${fs.map((f,i)=>`<button type="button" class="thumb" data-act="view-photo" data-ctx="add-${p}" data-i="${i}" aria-label="Open photo ${i+1}"><img src="${addURL('a:'+p+':'+i)}" alt=""></button>`).join('')}</div>`:''}
+    ${photoButtons('add-'+p)}</div>`}
+function onPhotoFiles(files){const ctx=S.photoTarget;S.photoTarget=null;if(!files.length||!ctx)return;
+  if(ctx==='session'&&S.active){queuePhotos(S.active.activityId||('name:'+S.active.activityName),S.active.activityName,files);return}
+  if(ctx.startsWith('add-')){const p=ctx.slice(4);S.addPhotos[p]=[...(S.addPhotos[p]||[]),...files];render()}}
+['ph-cam','ph-file'].forEach(id=>document.getElementById(id).addEventListener('change',ev=>{const fs=[...ev.target.files];ev.target.value='';onPhotoFiles(fs)}));
+document.addEventListener('keydown',ev=>{if(S.viewer&&ev.key==='Escape'){S.viewer=null;renderViewer()}});
+
 /* ---------- Render ---------- */
 const ICON={today:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',progress:'<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',map:'<circle cx="12" cy="12" r="2"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="7" r="2"/><circle cx="17" cy="19" r="2"/><path d="M10.5 10.8 6.5 7.3M13.8 11.3l3.6-2.8M13 13.8l3 3.6"/>',library:'<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>'};
 function renderTabs(){
@@ -417,7 +554,7 @@ function libBanner(){
   const qtxt=q?` ${q} ${q===1?'session is':'sessions are'} saved on this device and not yet in your sheet.`:'';
   if(S.syncing)return `<div class="banner" role="status"><span class="msg">Syncing with your sheet…</span></div>`;
   if(S.authNeeded){
-    parts.push(`<div class="banner" role="status"><span class="msg">Connect Google to ${S.lib?'refresh your library':'load your library'} and save sessions to your sheet.${qtxt}</span><button class="btn primary" data-act="sync">Connect</button></div>`);
+    parts.push(`<div class="banner" role="status"><span class="msg">${AUTH.token&&!AUTH.drive&&AUTH.exp>Date.now()?'Connect Google again to allow saving reference photos to your Drive.':'Connect Google to '+(S.lib?'refresh your library':'load your library')+' and save sessions to your sheet.'}${qtxt}</span><button class="btn primary" data-act="sync">Connect</button></div>`);
   } else if(S.libErr){
     const c=S.libErr.code||'';let m;
     if(c==='offline')m='You’re offline.';
@@ -490,6 +627,7 @@ function renderSession(){
     <div style="display:flex;flex-direction:column;gap:6px"><h1 style="font-size:28px">${esc(a.activityName)}</h1>
       ${a.link?`<a href="${esc(a.link)}" target="_blank" rel="noopener" style="font-size:14px">Open reference ↗</a>`:''}
       ${a.notes?`<span class="note">${esc(a.notes)}</span>`:''}</div>
+    ${sessionPhotosHtml()}
     <div class="card" style="display:flex;flex-direction:column;gap:14px">
       <div class="row" style="justify-content:space-between;align-items:baseline"><span class="timer" id="timer">${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}</span><span class="label">${a.pausedAt?'Paused':'of '+a.targetMin+':00'}</span></div>
       <div class="prog"><i id="tprog" style="width:${pct}%"></i></div>
@@ -614,11 +752,13 @@ function renderLog(){
   </div>`;
 }
 function addFormHtml(p){
+  const d=S.addDraft&&S.addDraft[p]||{};
   return `<form class="addform" data-p="${p}" style="display:flex;flex-direction:column;gap:10px">
-    <label class="f"><span class="label">Activity name</span><input type="text" id="${p}-add-name" required placeholder="e.g. Buster B. Jones: travis picking pattern 2"></label>
-    <div class="grid2" style="gap:10px"><label class="f"><span class="label">Link (optional)</span><input type="url" id="${p}-add-link" placeholder="https://"></label>
-    <label class="f"><span class="label">Category (optional)</span><select id="${p}-add-cat"><option value="">Decide later</option>${CAT_ORDER.map(c=>`<option value="${c}">${c} · ${esc((S.lib&&S.lib.cats[c]||{}).name||FALLBACK_NAMES[c])}</option>`).join('')}</select></label></div>
-    <label class="f"><span class="label">Note (optional)</span><input type="text" id="${p}-add-note"></label>
+    <label class="f"><span class="label">Activity name</span><input type="text" id="${p}-add-name" value="${esc(d.name||'')}" required placeholder="e.g. Buster B. Jones: travis picking pattern 2"></label>
+    <div class="grid2" style="gap:10px"><label class="f"><span class="label">Link (optional)</span><input type="url" id="${p}-add-link" value="${esc(d.link||'')}" placeholder="https://"></label>
+    <label class="f"><span class="label">Category (optional)</span><select id="${p}-add-cat"><option value="">Decide later</option>${CAT_ORDER.map(c=>`<option value="${c}"${d.cat===c?' selected':''}>${c} · ${esc((S.lib&&S.lib.cats[c]||{}).name||FALLBACK_NAMES[c])}</option>`).join('')}</select></label></div>
+    <label class="f"><span class="label">Note (optional)</span><input type="text" id="${p}-add-note" value="${esc(d.note||'')}"></label>
+    ${addPhotosHtml(p)}
     <div class="row"><button class="btn" type="submit">Add to inbox</button><span class="note" id="${p}-add-msg" role="status"></span></div>
   </form>`;
 }
@@ -688,7 +828,7 @@ function renderLibrary(){
   const items=lib.activities.filter(a=>(!cat||a.cat===cat)&&(!q||(a.name+' '+a.focus+' '+a.notes).toLowerCase().includes(q)));
   const rows=items.map(a=>{const inbox=!a.status;const el=eligible(a,lib);const last=lastDone(a);
     const pill=inbox?'<span class="pill warn">INBOX</span>':a.missing?'<span class="pill warn">'+esc(a.missing.toUpperCase())+'</span>':!el?`<span class="pill">${esc((a.status||'').toUpperCase()||'OFF')}</span>`:a.pinned?'<span class="pill ok">PINNED</span>':'';
-    return `<button class="libitem" data-act="start-lib" data-row="${a.row}"><span class="code sm" style="background:${a.cat?col(a.cat):'var(--panel-2)'}">${esc(a.cat||'?')}</span><span class="body" style="flex:1;min-width:0;display:flex;flex-direction:column;gap:2px"><span style="font-weight:600">${esc(a.name)}</span><span class="note" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc([a.focus,a.thread&&'Thread: '+a.thread].filter(Boolean).join(' · ')||a.notes)}</span></span><span class="mono note" style="text-align:right;flex-shrink:0">${fmtAgo(last)}</span>${pill}</button>`}).join('');
+    return `<button class="libitem" data-act="start-lib" data-row="${a.row}"><span class="code sm" style="background:${a.cat?col(a.cat):'var(--panel-2)'}">${esc(a.cat||'?')}</span><span class="body" style="flex:1;min-width:0;display:flex;flex-direction:column;gap:2px"><span style="font-weight:600">${esc(a.name)}</span><span class="note" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc([a.focus,a.thread&&'Thread: '+a.thread].filter(Boolean).join(' · ')||a.notes)}</span></span><span class="mono note" style="text-align:right;flex-shrink:0">${a.images.length?a.images.length+' photo'+(a.images.length>1?'s':'')+'<br>':''}${fmtAgo(last)}</span>${pill}</button>`}).join('');
   return `<div class="wrap wide">
     ${dbBanner()}
     <header class="top"><h1>Library</h1><a href="${SHEET_URL}" target="_blank" rel="noopener" style="font-size:14px">Open the sheet ↗</a></header>
@@ -712,7 +852,7 @@ function render(){
   const ae=document.activeElement;const keep=ae&&ae.id?{id:ae.id,s:ae.selectionStart,e:ae.selectionEnd}:null;
   let html=S.tab==='today'?renderToday():S.tab==='progress'?renderProgress():S.tab==='map'?renderMap():renderLibrary();
   if(S.tab!=='today'&&S.active)html=`<div class="wrap wide" style="padding-top:16px"><div class="banner"><span class="msg">Session in progress: ${esc(S.active.activityName)}</span><button class="btn primary" data-tab-go="today">Return</button></div></div>`+html;
-  $('#app').innerHTML=html;
+  $('#app').innerHTML=html;hydrateImgs();if(S.viewer)renderViewer();
   if(S.tab==='today'&&S.active&&!S.log)metroLoadFor();
   if(keep){const el=document.getElementById(keep.id);if(el){el.focus();try{el.setSelectionRange(keep.s,keep.e)}catch(e){}}}
 }
@@ -742,9 +882,27 @@ document.addEventListener('click',async ev=>{
   else if(act==='reload-lib'||act==='sync'){sync(true)}
   else if(act==='install'){const e=S.installEvt;if(!e)return;S.installEvt=null;try{await e.prompt();const c=await e.userChoice;if(c&&c.outcome!=='accepted'){S.installEvt=e}}catch(err){}render()}
   else if(act==='libcat'){S.libCat=b.dataset.c;render()}
+  else if(act==='photo-take'||act==='photo-pick'){S.photoTarget=b.dataset.ctx;if(b.dataset.ctx.startsWith('add-'))saveAddDraft(b.dataset.ctx.slice(4));
+    document.getElementById(act==='photo-take'?'ph-cam':'ph-file').click()}
+  else if(act==='photo-retry'){S.photoErr=null;if(hasToken())flushPhotos();else sync(true)}
+  else if(act==='view-photo'){if(b.dataset.ctx.startsWith('add-'))saveAddDraft(b.dataset.ctx.slice(4));S.viewer={ctx:b.dataset.ctx,i:+b.dataset.i,zoom:false};renderViewer()}
+  else if(act==='viewer-close'){S.viewer=null;renderViewer();if(!M.playing&&M.wake){M.wake.release().catch(()=>{});M.wake=null}}
+  else if(act==='viewer-prev'||act==='viewer-next'){const n=viewerRefs(S.viewer.ctx).length;S.viewer.i=(S.viewer.i+(act==='viewer-next'?1:n-1))%n;S.viewer.zoom=false;S.viewer.confirm=false;renderViewer()}
+  else if(act==='viewer-zoom'){S.viewer.zoom=!S.viewer.zoom;renderViewer()}
+  else if(act==='viewer-remove'){S.viewer.confirm=true;renderViewer()}
+  else if(act==='viewer-remove-yes'){const V=S.viewer;const ref=viewerRefs(V.ctx)[V.i];V.confirm=false;
+    if(V.ctx.startsWith('add-')){const p=V.ctx.slice(4);(S.addPhotos[p]||[]).splice(V.i,1);Object.keys(addURLs).forEach(k=>delete addURLs[k]);render();renderViewer();return}
+    if(ref.startsWith('p:')){lsSet('pc.imgQ',photoQ().filter(q=>'p:'+q.tmp!==ref));await cacheDel(ref);render();renderViewer();return}
+    if(!hasToken()){toast('Connect first, then remove it.');renderViewer();return}
+    try{const a=findAct(S.active.activityId||('name:'+S.active.activityName));await editImagesCell(a&&a.id?a.id:'name:'+S.active.activityName,cur=>cur.filter(x=>x!==ref));
+      if(a)a.images=a.images.filter(x=>x!==ref);toast('Photo removed from this activity')}catch(e){toast('Couldn’t remove it ('+(e.code||'error')+')')}
+    render();renderViewer()}
 });
+function saveAddDraft(p){const v=id=>{const el=$('#'+p+'-add-'+id);return el?el.value:''};(S.addDraft=S.addDraft||{})[p]={name:v('name'),link:v('link'),cat:v('cat'),note:v('note')}}
+document.addEventListener('change',ev=>{const m=/^(lib|log)-add-(cat)$/.exec(ev.target.id||'');if(m)saveAddDraft(m[1])});
 document.addEventListener('input',ev=>{
   if(ev.target.id==='lib-q'){S.libFilter=ev.target.value;render()}
+  {const m=/^(lib|log)-add-(name|link|note)$/.exec(ev.target.id||'');if(m)saveAddDraft(m[1])}
   if(ev.target.id==='log-min'&&S.log){S.log.minutes=parseFloat(ev.target.value)||0;const x=document.querySelector('header.top .mono');if(x)x.textContent='+'+Math.max(0,Math.round(S.log.minutes))+' XP'}
   if(ev.target.id==='log-note'&&S.log)S.log.note=ev.target.value;
   if((ev.target.id==='log-min'||ev.target.id==='log-note')&&S.log)persistLog();
@@ -767,12 +925,15 @@ document.addEventListener('submit',async ev=>{
     if(!hasToken()){msg.textContent='Tap Connect at the top first, then add it.';return}
     const a=await getValues('Activities!A1:A1000');let row=null;for(let i=1;i<a.length;i++){if(!String((a[i]||[])[0]||'').trim()){row=i+1;break}}if(row==null)row=a.length+1;
     const I=S.lib.cols;const vals=[];const put=(k,v)=>{if(I[k]>=0)vals[I[k]]=v};
+    const newId='act-'+Math.random().toString(36).slice(2,8);put('id',newId);
     put('name',name);put('link',$('#'+p+'-add-link').value.trim());put('cat',$('#'+p+'-add-cat').value);put('notes',$('#'+p+'-add-note').value.trim());
     const d=new Date();put('added',(d.getMonth()+1)+'/'+d.getDate()+'/'+d.getFullYear());
     const last=vals.length-1;for(let i=0;i<=last;i++)if(vals[i]===undefined)vals[i]=null;
     await updateValues('Activities!A'+row+':'+colLetter(last)+row,[vals]);
     if(p==='log'&&S.log){syncLogFields();S.log.added.push(name)}
+    const photos=S.addPhotos[p]||[];S.addPhotos[p]=[];if(S.addDraft)delete S.addDraft[p];Object.keys(addURLs).forEach(k=>delete addURLs[k]);
     toast('Added to the inbox');await sync(false);
+    if(photos.length)await queuePhotos(newId,name,photos);
   }catch(e){msg.textContent=e&&(e.code==='auth_cancelled'||e.code==='auth')?'Connect Google to add to the sheet.':'Couldn’t add it ('+(e&&e.code||'error')+'). Try again.'}
 });
 function syncLogFields(){const m=$('#log-min'),n=$('#log-note');if(m)S.log.minutes=parseFloat(m.value)||0;if(n)S.log.note=n.value}
