@@ -192,7 +192,10 @@ function colLetter(i){let s='';i++;while(i>0){const m=(i-1)%26;s=String.fromChar
 /* ---------- Google auth + Sheets API ---------- */
 const AUTH={token:null,exp:0};
 (()=>{const t=lsGet('pc.tok');if(t&&t.exp>Date.now()+60000){AUTH.token=t.token;AUTH.exp=t.exp;AUTH.drive=/drive\.file/.test(t.scope||'')}})();
-function hasToken(){return !!AUTH.token&&AUTH.exp>Date.now()+30000&&AUTH.drive}
+// Shared sign-in with Band Desk and Diet Desk (same web address, same Google project): one pass in "gh.auth".
+function loadShared(){const t=lsGet('gh.auth');if(t&&t.token&&t.exp>Date.now()+60000&&/drive\.file/.test(t.scope||'')&&/spreadsheets/.test(t.scope||'')&&(!AUTH.token||!AUTH.drive||t.exp>AUTH.exp)){AUTH.token=t.token;AUTH.exp=t.exp;AUTH.drive=true}}
+function hasToken(){if(!(AUTH.token&&AUTH.exp>Date.now()+30000&&AUTH.drive))loadShared();return !!AUTH.token&&AUTH.exp>Date.now()+30000&&AUTH.drive}
+const consented=()=>!!(lsGet('pc.consented')||lsGet('gh.consented'));
 function redirectUri(){return location.origin+location.pathname.replace(/index\.html$/,'')}
 // Full-page OAuth redirect (works inside installed apps, where sign-in pop-ups fail).
 // silent=true asks Google for a token without showing anything; it comes straight back
@@ -202,15 +205,15 @@ function signIn(silent){
   const state=Math.random().toString(36).slice(2);
   lsSet('pc.oauthState',state);lsSet('pc.oauthSilent',!!silent);
   const q=new URLSearchParams({client_id:CLIENT_ID,redirect_uri:redirectUri(),response_type:'token',scope:SCOPE,include_granted_scopes:'true',state});
-  if(silent)q.set('prompt','none');else if(!lsGet('pc.consented'))q.set('prompt','consent');
+  if(silent)q.set('prompt','none');else if(!consented())q.set('prompt','consent');
   location.assign('https://accounts.google.com/o/oauth2/v2/auth?'+q.toString());
   return new Promise(()=>{});
 }
 function trySilent(){
-  if(!lsGet('pc.consented')||lsGet('pc.silentOk')===false||S.libErr)return false;
+  if(!consented()||S.libErr)return false;
   if(navigator.onLine===false)return false;
-  const last=lsGet('pc.silentAt')||0;if(Date.now()-last<5*60000)return false;
-  lsSet('pc.silentAt',Date.now());signIn(true);return true;
+  const last=lsGet('gh.silentAt')||0;if(Date.now()-last<5*60000)return false;
+  lsSet('gh.silentAt',Date.now());signIn(true);return true;
 }
 function handleOAuthReturn(){
   const h=location.hash.startsWith('#')?location.hash.slice(1):'';if(!h||!/(access_token|error)=/.test(h))return;
@@ -218,17 +221,19 @@ function handleOAuthReturn(){
   const want=lsGet('pc.oauthState');lsSet('pc.oauthState',null);
   const silent=!!lsGet('pc.oauthSilent');lsSet('pc.oauthSilent',null);
   if(p.get('error')){
-    if(silent){lsSet('pc.silentOk',false);return}
+    if(silent)return;
     S.libErr={code:p.get('error')==='access_denied'?'auth_denied':'auth_failed',message:p.get('error')};return}
   if(!want||p.get('state')!==want){if(!silent)S.libErr={code:'auth_failed',message:'sign-in state mismatch, try again'};return}
   AUTH.token=p.get('access_token');AUTH.exp=Date.now()+(Number(p.get('expires_in'))||3600)*1000;
   const sc=p.get('scope')||'';AUTH.drive=/drive\.file/.test(sc);
-  lsSet('pc.tok',{token:AUTH.token,exp:AUTH.exp,scope:sc});lsSet('pc.consented',true);lsSet('pc.silentOk',true);
+  lsSet('pc.tok',{token:AUTH.token,exp:AUTH.exp,scope:sc});lsSet('pc.consented',true);
+  lsSet('gh.auth',{token:AUTH.token,exp:AUTH.exp,scope:sc});lsSet('gh.consented',true);
 }
+function dropToken(){const sh=lsGet('gh.auth');if(sh&&sh.token===AUTH.token)lsSet('gh.auth',null);AUTH.token=null;lsSet('pc.tok',null)}
 async function api(path,opts){
   if(!hasToken())throw {code:'auth'};
   let r;try{r=await fetch(API+path,{...(opts||{}),headers:{Authorization:'Bearer '+AUTH.token,'Content-Type':'application/json'}})}catch(e){throw {code:'offline'}}
-  if(r.status===401){AUTH.token=null;lsSet('pc.tok',null);throw {code:'auth'}}
+  if(r.status===401){dropToken();throw {code:'auth'}}
   if(!r.ok){let m='';try{m=(await r.json()).error.message}catch(e){}throw {code:'http_'+r.status,message:m}}
   return r.json();
 }
@@ -444,7 +449,7 @@ function photosFor(key,name){const a=findAct(key)||(name?findAct('name:'+name):n
 async function gfetch(url,opts){
   if(!hasToken())throw {code:'auth'};
   let r;try{r=await fetch(url,{...(opts||{}),headers:{Authorization:'Bearer '+AUTH.token,...((opts&&opts.headers)||{})}})}catch(e){throw {code:'offline'}}
-  if(r.status===401){AUTH.token=null;lsSet('pc.tok',null);throw {code:'auth'}}
+  if(r.status===401){dropToken();throw {code:'auth'}}
   if(!r.ok){let m='';try{m=(await r.json()).error.message}catch(e){}
     if(r.status===403&&/not been used|disabled/i.test(m))throw {code:'drive_off',message:m};
     if(r.status===403&&/insufficient|scope/i.test(m)){AUTH.drive=false;throw {code:'auth'}}
